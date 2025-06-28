@@ -100,7 +100,8 @@ class ReactionWheel:
         derivative = (error - previous_error) / dt
         control = kp * error + ki * integral + kd * derivative
         return control, error, integral
-    
+
+
     def calculate_moment_of_inertia(self, mass, side1=0.1, side2=0.1, I_type="sat"):
         if I_type == "sat":
             """
@@ -128,14 +129,18 @@ class ReactionWheel:
         dt = 0.1  # Time step in seconds
         omega_wheel = 0  # Initialize angular velocity
 
+        last_wheel_percentage = 0
+
         initial_yaw = self.imu.get_current_yaw()
         turns = initial_yaw // 360
         setpoint = setpoint + (turns * 360)  # Adjust setpoint to the same turn as initial_yaw
+        if abs(setpoint) < abs(initial_yaw):
+            setpoint + 360
 
         # PID Parameters
-        kp = 2.5  # Proportional gain
-        ki = 0.05  # Integral gain
-        kd = 0.03  # Derivative gain
+        kp = 3  # Proportional gain
+        ki = 0.1  # Integral gain
+        kd = 0.05  # Derivative gain
 
         self.set_state("ROTATING")  # Set state to rotating
 
@@ -161,20 +166,26 @@ class ReactionWheel:
             
             # Cap voltage to motor's operational range and convert to duty cycle (0-100%)
             voltage = np.clip(voltage, 0, self.motor.v)  # Force positive voltage
+
             duty_cycle = (voltage / self.motor.v) * 100  # 0-100% range
             
             # Ensure duty cycle stays within 0-100%
             duty_cycle = np.clip(duty_cycle, 0, 100)
+
+            if (duty_cycle / last_wheel_percentage) > 2 and last_wheel_percentage != 0:
+                duty_cycle = last_wheel_percentage * 2
             
             # Update motor speed
             self.motor.set_speed(duty_cycle)
+            last_wheel_percentage = duty_cycle
 
             previous_error = error
             
             # Logging (optional)
-            print(f"Target: {setpoint:.2f}, Current: {pv:.2f}, Duty: {duty_cycle:.1f}%")
+            print(f"Target: {setpoint:.1f}, Current: {pv:.1f}, Duty: {duty_cycle:.1f}%")
             
             time.sleep(dt)
+        self.stop_reaction_wheel()  # Stop the reaction wheel after rotation
 
     def activate_wheel_with_speed_desired(self, setpoint = 20):
         """
@@ -190,8 +201,8 @@ class ReactionWheel:
 
         # PID Parameters
         kp = 2  # Proportional gain
-        ki = 0.05  # Integral gain
-        kd = 0.01  # Derivative gain
+        ki = 0.1  # Integral gain
+        kd = 0.05  # Derivative gain
 
         self.set_state("ROTATING")  # Set state to rotating
 
@@ -218,6 +229,7 @@ class ReactionWheel:
             previous_error = error
 
             time.sleep(dt)
+        self.stop_reaction_wheel()  # Stop the reaction wheel after rotation
 
     def activate_wheel_to_align(self, last_speed):
         """
@@ -263,6 +275,7 @@ class ReactionWheel:
 
             time.sleep(dt)
 
+        self.stop_reaction_wheel()  # Stop the reaction wheel after rotation
         
     def get_status(self):
         """
@@ -275,12 +288,18 @@ class ReactionWheel:
     def calibration_rotation(self):
         """Perform a calibration rotation."""
         # Test motor from 50% to 100% throttle
-        for percent in range(0, 20, 5):
+        for percent in range(5, 15, 2):
             self.motor.set_speed(percent)
-            time.sleep(2)
+            time.sleep(1)
         
-        for percent in range(20, 0, -10):
+        for percent in range(15, 0, -2):
             self.motor.set_speed(percent)
-            time.sleep(2)
+            time.sleep(1)
 
         self.motor.stop()  # Stop the motor
+
+    def stop_reaction_wheel(self):
+        """
+        Stop the reaction wheel.
+        """
+        self.motor.stop()
