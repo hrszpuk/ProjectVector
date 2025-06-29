@@ -1,14 +1,16 @@
-import asyncio
 import os
 import socket
 import websockets
 import json
+import base64
 from enums import TTCState, MessageType
 from datetime import datetime
 from TTC.utils import get_connection_info
+import threading
+import asyncio
 
 class TTC:
-    def __init__(self, pipe, log_queue, port=8000, buffer_size=1024, format="utf-8", byteorder_length=8, max_retries=3):
+    def __init__(self, pipe, event_loop, log_queue, port=8000, buffer_size=1024, format="utf-8", byteorder_length=8, max_retries=3):
         log_queue.put(("TT&C", "Initialising..."))
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s.connect(("8.8.8.8", 0))
@@ -16,6 +18,7 @@ class TTC:
         # module configuration
         self.state = TTCState.INITIALISING
         self.pipe = pipe
+        self.event_loop = event_loop
         self.log_queue = log_queue
         self.BUFFER_SIZE = buffer_size
         self.FORMAT = format
@@ -32,8 +35,39 @@ class TTC:
         log_queue.put(("TT&C", "Initialised"))
 
     def log(self, msg):
-        # print(f"(TT&C) {msg}")
         self.log_queue.put(("TT&C", msg))
+
+    def start_pipe_listener(self):
+        def loop_process():
+            self.log("Starting OBDH listener thread...")
+
+            while True:
+                if self.pipe.poll():
+                    instruction = self.pipe.recv()
+                    command = instruction[0]
+                    args = instruction[1] if len(instruction) == 2 else None
+                    self.log(f"Received command: {command} with args: {args} from OBDH")
+                    pipe_loop = asyncio.get_event_loop()
+
+                    match command:
+                        case "stop":
+                            self.log("OBDH listener shutting down...")
+                            self.event_loop.call_soon_threadsafe(self.event_loop.stop)
+                            break
+                        case "log":
+                            asyncio.run_coroutine_threadsafe(self.send_log(args["message"]), pipe_loop)
+                        case "send_message":
+                            asyncio.run_coroutine_threadsafe(self.send_message(args["message"]), pipe_loop)
+                        case "send_file":
+                            asyncio.run_coroutine_threadsafe(self.send_file(args["path"]), pipe_loop)
+                        case "health_check":
+                            health = self.health_check()
+                            self.pipe.send(health)
+                        case _:
+                            self.log(f"Invalid instruction received from OBDH: {command}")
+
+        t = threading.Thread(target=loop_process, daemon=True)
+        t.start()
 
     async def start_server(self):
         try:
@@ -65,8 +99,7 @@ class TTC:
     async def handle_message(self):
         message = await self.connection.recv()
         self.last_command_received = datetime.now().strftime("%d-%m-%Y %H:%M:%S GMT")
-        if message != "ping":
-            self.log(f"({self.last_command_received}) CubeSat received: {message}")
+        self.log(f"({self.last_command_received}) CubeSat received: {message}")
         await self.process_command(message)
 
     async def send_log(self, message):
@@ -74,6 +107,7 @@ class TTC:
 
         try:
             await self.connection.send(json.dumps({"type": MessageType.LOG.name.lower(), "data": message}))
+            self.log(f"Sent \"{message}\" to Ground")
         except Exception as err:
             self.log(f"[ERROR] Failed to send \"{message}\": {err}")
 
@@ -81,27 +115,53 @@ class TTC:
         self.log(f"Sending \"{message}\" to Ground...")
 
         try:
-            await self.connection.send(json.dumps({"type": MessageType.MESSAGE.name.lower(), "data": message}))
+            await self.connection.send(json.dumps({"timestamp": datetime.now().strftime("%d-%m-%Y %H:%M:%S GMT"), "type": MessageType.MESSAGE.name.lower(), "data": message}))
             self.log(f"Sent \"{message}\" to Ground")
         except Exception as err:
             self.log(f"[ERROR] Failed to send \"{message}\": {err}")
 
     async def process_command(self, msg):
-    
-        if msg == "ping":
-            await self.connection.send(f"HEARTBEAT {datetime.now().time()}")
-        else:
-            self.log("Processing command...")
-            tokens = msg.split(" ")
-            command = tokens[0]
-            self.log(f"Command: {command}")
-            arguments = tokens[1:]
-            self.log(f"Arguments: {arguments}")
-            self.log(f"Received command \"{command}\" with {len(arguments)} arguments ({arguments})")
-            loop = asyncio.get_running_loop()
-            await loop.run_in_executor(None, self.pipe.send, {"response": msg, "command": command, "arguments": arguments})
+        self.log("Processing command...")
+        tokens = msg.split(" ")
+        command = tokens[0]
+        arguments = tokens[1:] if len(tokens) > 1 else None
+        self.log(f"Command: {command}; Arguments: {arguments}")
 
-        # NOTE(remy): "cancel_phase" and other commands are all handled in OBDH/__init__.py :)
+        match command:
+            case "ping":
+                await self.send_message("pong")
+                pass
+            case "get_file":
+                if arguments:
+                    path = arguments[0]
+                    await self.send_file(path)
+                else:
+                    await self.send_message("No file path provided!")
+            case "start_phase":
+                if arguments:
+                    phase = int(arguments[0])
+                    subphase = arguments[1] if len(arguments) == 2 else None
+                    
+                    match phase:
+                        case 1 | 2:
+                            self.pipe.send(msg)
+                            await self.send_message(f"Starting phase {phase}...")
+                        case 3:
+                            if subphase:
+                                self.pipe.send(msg)
+                                await self.send_message(f"Starting phase {phase} subphase {subphase}...")
+                            else:
+                                await self.send_message("No subphase provided!")
+                        case _:
+                            await self.send_message(f"{phase} is not a valid phase!")
+                else:
+                    await self.send_message("No phase provided!")
+            case "shutdown":
+                await self.send_message("Shutting down...")
+                self.pipe.send("shutdown")
+            case _:
+                self.log(f"[ERROR] Invalid command received: {command}")
+                await self.send_message(f"{command} is not a valid command!")
 
     async def send_file(self, file_path):
         retries = 0
@@ -114,23 +174,19 @@ class TTC:
                     self.log(f"[ERROR] {file_path} does not exist!")
                     break
 
-                if not os.path.isdir(file_path):
-                    self.log(f"[ERROR] {file_path} does not point to a directory!")
-                    break
-
                 file_base_name = os.path.basename(file_path)
                 file_size = os.path.getsize(file_path)
-                file_size_in_bytes = file_size.to_bytes(self.BYTEORDER_LENGTH, "big")
                 self.log("Sending file metadata...")
-                await self.connection.send(json.dumps({"type": MessageType.FILEMETADATA.name.lower(), "data": {"size": file_size_in_bytes, "name": file_base_name}}))
+                await self.connection.send(json.dumps({"timestamp": datetime.now().strftime("%d-%m-%Y %H:%M:%S GMT"), "type": MessageType.FILEMETADATA.name.lower(), "data": {"size": file_size, "name": file_base_name}}))
                 self.log("Sent file metadata")
 
                 with open(file_path, "rb") as f:
                     self.log("Sending file data...")
 
                     while chunk := f.read(self.BUFFER_SIZE):
-                        await self.connection.send(json.dumps({"type": MessageType.FILEDATA.name.lower(), "data": chunk}))
+                        await self.connection.send(json.dumps({"timestamp": datetime.now().strftime("%d-%m-%Y %H:%M:%S GMT"), "type": MessageType.FILEDATA.name.lower(), "data": base64.b64encode(chunk).decode("ascii")}))
 
+                    await self.send_message("File send complete")
                     self.log("Sent file data")
 
                 break                
